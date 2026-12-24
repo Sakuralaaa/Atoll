@@ -20,6 +20,8 @@ atoll env set -s api DATABASE_URL=...
 atoll env import -s api .env
 atoll logs api -f
 atoll domain add api.example.com -s api
+atoll volumes add data:/data -s api          # 挂载卷，会重新部署
+atoll volumes rm data -s api                 # 只卸载，数据留在服务器上
 atoll templates deploy postgres -p saas-api
 atoll apps create memos --domain memos.example.com
 atoll migrate saas-api --to fra

@@ -65,12 +65,13 @@ func imageName(image string) string {
 
 func newDeployCmd(app *App) *cobra.Command {
 	var project, name, server, template string
-	var ports, envs, domains []string
+	var ports, envs, domains, volumes []string
 	var gitFlags GitFlags
 	cmd := &cobra.Command{
-		Use: "deploy [IMAGE] -p PROJECT [--name NAME] [--port [name:]PORT[/proto]] [--env K=V] [--domain HOST] [--server SERVER] [--git URL [--branch B] [--context DIR] [--dockerfile F] [--build-arg K=V] [--git-token-env VAR] [--ssh-key-file F] [--poll 5m] [--builder auto|dockerfile|generated] [--stack S] [--start-cmd CMD]]",
+		Use: "deploy [IMAGE] -p PROJECT [--name NAME] [--port [name:]PORT[/proto]] [--env K=V] [--domain HOST] [--volume [NAME:]/PATH[:ro]] [--server SERVER] [--git URL [--branch B] [--context DIR] [--dockerfile F] [--build-arg K=V] [--git-token-env VAR] [--ssh-key-file F] [--poll 5m] [--builder auto|dockerfile|generated] [--stack S] [--start-cmd CMD]]",
 		Example: "  atoll deploy ghcr.io/me/app:v2 -p shop --port web:3000/http --domain app.example.com\n" +
 			"  atoll deploy --git https://github.com/me/app --branch main -p shop --port 3000\n" +
+			"  atoll deploy ghcr.io/me/app:v2 -p shop --volume data:/data --volume /config:ro\n" +
 			"  GH_TOKEN=... atoll deploy --git https://github.com/me/private -p shop --git-token-env GH_TOKEN\n" +
 			"  GL_TOKEN=... atoll deploy --git https://gitlab.com/me/app -p shop --git-token-env GL_TOKEN --port 3000\n" +
 			"  atoll deploy --git git@git.example.com:me/app.git --ssh-key-file ~/.ssh/deploy_key --poll 5m -p shop\n" +
@@ -109,8 +110,8 @@ func newDeployCmd(app *App) *cobra.Command {
 				if project == "" {
 					return fmt.Errorf("-p PROJECT is required")
 				}
-				if len(ports) > 0 || len(domains) > 0 {
-					return fmt.Errorf("--port and --domain do not apply to --template (templates bring their own ports; add a domain with `atoll domain add`)")
+				if len(ports) > 0 || len(domains) > 0 || len(volumes) > 0 {
+					return fmt.Errorf("--port, --domain and --volume do not apply to --template (templates bring their own ports and data volume; add a domain with `atoll domain add`, a volume with `atoll volumes add`)")
 				}
 				n := name
 				if len(args) == 1 {
@@ -161,6 +162,14 @@ func newDeployCmd(app *App) *cobra.Command {
 				}
 				parsed = append(parsed, pp)
 			}
+			var vols []api.Volume
+			for _, v := range volumes {
+				pv, err := ParseVolume(v)
+				if err != nil {
+					return err
+				}
+				vols = append(vols, pv)
+			}
 			ctx := ctxOf(cmd)
 			rw := &readyWaiter{app: app, c: c}
 			if app.WaitReady {
@@ -170,7 +179,7 @@ func newDeployCmd(app *App) *cobra.Command {
 					}
 				}
 			}
-			res, err := Deploy(ctx, c, DeployRequest{Project: project, Image: image, Git: git, Name: name, Ports: parsed, Env: envMap, EnvOrder: envOrder, Domains: domains, Server: server})
+			res, err := Deploy(ctx, c, DeployRequest{Project: project, Image: image, Git: git, Name: name, Ports: parsed, Env: envMap, EnvOrder: envOrder, Domains: domains, Volumes: vols, Server: server})
 			if res != nil && len(res.Pending) > 0 {
 				for _, p := range res.Pending {
 					fmt.Fprintln(app.Err, "pending approval:", p)
@@ -200,6 +209,7 @@ func newDeployCmd(app *App) *cobra.Command {
 	f.StringVar(&name, "name", "", "service name (default: image name)")
 	f.StringArrayVar(&ports, "port", nil, "port as [name:]PORT[/http|tcp|udp], repeatable")
 	f.StringArrayVarP(&envs, "env", "e", nil, "KEY=VALUE, repeatable")
+	f.StringArrayVar(&volumes, "volume", nil, "persistent volume as [NAME:]/PATH[:ro], repeatable (an existing service keeps its other volumes; remove one with `atoll volumes rm`)")
 	f.StringArrayVar(&domains, "domain", nil, "hostname to route to the first http port, repeatable (needs the domains permission)")
 	f.StringVar(&server, "server", "", "server name or id for a new service (default: the project's server)")
 	f.StringVar(&template, "template", "", "deploy a database template (postgres, mysql, redis, mongodb) instead of an image")
@@ -220,6 +230,9 @@ type DeployRequest struct {
 	Env      map[string]string
 	EnvOrder []string
 	Domains  []string
+	// Volumes are mounted in a new service; an existing service gets them added (a volume of
+	// the same name is changed) and keeps its other volumes.
+	Volumes []api.Volume
 	// Server (name or id) places a newly created service on that server instead of the
 	// project's. For an existing service it must match where it runs (move it with migrate).
 	Server string
@@ -291,16 +304,20 @@ func Deploy(ctx context.Context, c *client.Client, r DeployRequest) (*DeployResu
 		if ports == nil {
 			ports = []api.Port{}
 		}
+		vols, _, err := mergeVolumes(nil, r.Volumes)
+		if err != nil {
+			return nil, err
+		}
 		if r.Git != nil {
 			// env goes into the create request so it does not trigger a second build
-			svc, err = c.CreateServiceWithEnv(ctx, p.ID, api.Service{Name: r.Name, Kind: "image", Git: r.Git, Ports: ports, Volumes: []api.Volume{}, ServerID: serverID}, set)
+			svc, err = c.CreateServiceWithEnv(ctx, p.ID, api.Service{Name: r.Name, Kind: "image", Git: r.Git, Ports: ports, Volumes: vols, ServerID: serverID}, set)
 			if err != nil {
 				return nil, err
 			}
 			res.Action = "created"
 			set = nil
 		} else {
-			svc, err = c.CreateService(ctx, p.ID, api.Service{Name: r.Name, Kind: "image", Image: r.Image, Ports: ports, Volumes: []api.Volume{}, ServerID: serverID})
+			svc, err = c.CreateService(ctx, p.ID, api.Service{Name: r.Name, Kind: "image", Image: r.Image, Ports: ports, Volumes: vols, ServerID: serverID})
 			if err != nil {
 				return nil, err
 			}
@@ -327,6 +344,15 @@ func Deploy(ctx context.Context, c *client.Client, r DeployRequest) (*DeployResu
 		}
 		if len(r.Ports) > 0 {
 			patch["ports"] = r.Ports
+		}
+		if len(r.Volumes) > 0 {
+			vols, changed, err := mergeVolumes(existing.Volumes, r.Volumes)
+			if err != nil {
+				return nil, err
+			}
+			if changed {
+				patch["volumes"] = vols
+			}
 		}
 		envChanged := false
 		if len(set) > 0 {

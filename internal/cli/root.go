@@ -98,7 +98,7 @@ func NewRoot(app *App) *cobra.Command {
 
 	root.AddCommand(
 		newLoginCmd(app), newVersionCmd(app), newServersCmd(app), newProjectsCmd(app),
-		newServicesCmd(app), newDeployCmd(app), newEnvCmd(app), newLogsCmd(app),
+		newServicesCmd(app), newVolumesCmd(app), newDeployCmd(app), newEnvCmd(app), newLogsCmd(app),
 		newActionCmd(app, "restart", "Restart a service's container"),
 		newActionCmd(app, "stop", "Stop a service"),
 		newActionCmd(app, "start", "Start a stopped service"),

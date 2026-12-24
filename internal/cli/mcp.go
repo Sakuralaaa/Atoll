@@ -94,6 +94,9 @@ var mcpToolPerm = map[string]string{
 	"env_get":               api.PermRead,
 	"domain_list":           api.PermRead,
 	"domain_remove":         api.PermDomains,
+	"volume_list":           api.PermRead,
+	"volume_add":            api.PermDeploy,
+	"volume_remove":         api.PermDeploy,
 }
 
 // mcpLegacyNames maps the tool names used before v0.1.8 to the current <resource>_<action>
@@ -308,7 +311,7 @@ func mcpTools(app *App) []server.ServerTool {
 		return server.ServerTool{Tool: tl, Handler: mcpHandle(app, body)}
 	}
 	const imm = " Runs immediately when the token has the %s permission (no confirmation step unless the token requires approval), so confirm with the user first."
-	return []server.ServerTool{
+	tools := []server.ServerTool{
 		t(tool("server_list", "List the user's servers with status and resource usage.", true, false),
 			func(ctx context.Context, c *client.Client, r mcp.CallToolRequest) (any, error) {
 				return c.ListServers(ctx)
@@ -360,6 +363,7 @@ func mcpTools(app *App) []server.ServerTool {
 			mcp.WithArray("ports", mcp.WithStringItems(), mcp.Description("ports as [name:]PORT[/http|tcp|udp]")),
 			mcp.WithObject("env", mcp.Description("environment variables to set, {KEY: VALUE}")),
 			mcp.WithArray("domains", mcp.WithStringItems(), mcp.Description("hostnames to route to the first http port (needs the domains permission; runs immediately)")),
+			mcp.WithArray("volumes", mcp.WithStringItems(), mcp.Description("persistent volumes as [NAME:]/PATH[:ro], e.g. data:/data; an existing service keeps its other volumes (see volume_add / volume_remove)")),
 			mcp.WithString("server", mcp.Description("server name or id for a NEW service (default: the project's server; both must be on the tailnet)"))),
 			func(ctx context.Context, c *client.Client, r mcp.CallToolRequest) (any, error) {
 				project, err := reqStr(r, "project")
@@ -390,8 +394,16 @@ func mcpTools(app *App) []server.ServerTool {
 					}
 					ports = append(ports, pp)
 				}
+				var vols []api.Volume
+				for _, v := range r.GetStringSlice("volumes", nil) {
+					pv, err := ParseVolume(v)
+					if err != nil {
+						return nil, err
+					}
+					vols = append(vols, pv)
+				}
 				env := argMap(r, "env")
-				return Deploy(ctx, c, DeployRequest{Project: project, Image: image, Git: git, Name: name, Ports: ports, Env: env, EnvOrder: sortedKeys(env), Domains: r.GetStringSlice("domains", nil), Server: r.GetString("server", "")})
+				return Deploy(ctx, c, DeployRequest{Project: project, Image: image, Git: git, Name: name, Ports: ports, Env: env, EnvOrder: sortedKeys(env), Domains: r.GetStringSlice("domains", nil), Volumes: vols, Server: r.GetString("server", "")})
 			}),
 		t(tool("template_list", "List the one-click database templates (postgres, mysql, redis, mongo) with their image, ports and the exposed variables other services can reference (e.g. ${POSTGRES_CONNECTION_STRING}).", true, false),
 			func(ctx context.Context, c *client.Client, r mcp.CallToolRequest) (any, error) {
@@ -926,6 +938,7 @@ func mcpTools(app *App) []server.ServerTool {
 				return c.RestoreBackup(ctx, b.ID, target)
 			}),
 	}
+	return append(tools, volumeMCPTools(t)...) // mcp_volumes.go
 }
 
 // mcpGitSource reads the deploy tool's git arguments (nil when repo is not given). There is
